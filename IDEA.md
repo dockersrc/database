@@ -25,8 +25,15 @@ at one address.
 - All environment variables supported by each official image work here,
   including their `_FILE` forms where the official image has them.
 - Password and authentication behavior matches each official image,
-  including refusing to start where the official image would.
+  including refusing to start where the official image would. If no
+  password is supplied, one random shared password is generated before
+  database startup and saved to `/config/secrets` with mode `0644`.
+  Existing files are reused on restart; keep or mount `/config` across
+  container replacement to reuse the password.
 - SQL Server uses its fixed `sa` administrator login and starts only on amd64.
 - `ROOT_USER` and `ROOT_PASS` set the shared login where an engine permits
   it. SQL Server keeps its fixed `sa` login. Any one password is shared
   with engines that have none; an engine's own variables win.
+- Health is successful only after the init supervisor and every enabled
+  database server are running and accepting connections; SQLite must execute
+  a query successfully.

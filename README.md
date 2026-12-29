@@ -66,6 +66,13 @@ variable set for one engine always wins for that engine.
 - `ROOT_USER_FILE` and `ROOT_PASS_FILE` read the value from a file.
   Setting both `ROOT_PASS` and `ROOT_PASS_FILE` stops the container.
 - A `ROOT_USER` of `root` leaves PostgreSQL's superuser as `postgres`.
+- If no password source is set, startup creates one random shared password
+  in `/config/secrets` before launching the databases. The file contains
+  only the password and has mode `0644` so any container user can read it.
+  An existing file is reused on restart. To keep it across container
+  replacement, preserve or mount `/config`. CI can read it while the
+  container starts with `docker exec <container> cat /config/secrets`, then
+  wait for Docker health before running database tests.
 - Without `ROOT_PASS`, the shared password is the first one found in:
   `MSSQL_SA_PASSWORD`, `POSTGRES_PASSWORD`, `MARIADB_ROOT_PASSWORD`,
   `MYSQL_ROOT_PASSWORD`, `MONGO_INITDB_ROOT_PASSWORD`, `VALKEY_PASSWORD`
@@ -245,8 +252,10 @@ Nothing is persistent by default. To keep data, mount:
 
 ## Health
 
-The container reports healthy once every enabled engine accepts
-connections on its default port.
+The container reports healthy after the init supervisor is running, every
+enabled server has a live init process and accepts connections, and SQLite
+can execute a query. SQL Server is skipped on arm64 because its server
+binary is not included there.
 
 ## Build
 

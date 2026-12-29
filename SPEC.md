@@ -36,3 +36,10 @@ These override `AI.md` for this repo only.
   maps `ROOT_USER` and `ROOT_PASS` to each engine. A shared user of `root`
   leaves PostgreSQL's superuser as `postgres`. The vendored MariaDB and
   Valkey scripts carry one edit each for this.
+- With no supplied password, `__entrypoint_local` generates a random shared
+  password into `/config/secrets` before starting services. The file is one
+  password with mode `0644`; an existing valid file is reused. Preserve or
+  mount `/config` to reuse it across container replacement.
+- The database healthcheck requires a live init supervisor, a live init
+  process and ready endpoint for every enabled server, and a successful
+  in-memory SQLite query.
