@@ -1,32 +1,55 @@
 #!/usr/bin/env bash
-# Succeed only when every enabled engine accepts network connections
+# Succeed only when the init supervisor and every enabled engine are ready.
 set -eo pipefail
+# shellcheck source=rootfs/usr/local/etc/docker/functions/entrypoint.sh
+. /usr/local/etc/docker/functions/entrypoint.sh
 # Temporary init servers listen on loopback or a socket, so check the container address
 host="$(hostname -i | tr ' ' '\n' | grep -m1 -E -- '^[0-9]+\.')"
 __fail() {
   echo "database: $1 is not ready" >&2
   exit 1
 }
+__engine_process_ready() {
+  local engine="$1" marker=""
+  for marker in /run/init.d/*.service; do
+    [ -f "$marker" ] || continue
+    [ "$(<"$marker")" = "$engine" ] || continue
+    __pid_file_alive "${marker%.service}.pid" || __fail "$engine init process"
+    return 0
+  done
+  __fail "$engine init process"
+}
 # an engine turned off with {APPNAME}_ENABLED is not expected to answer
 __on() {
   local name="$1_ENABLED"
   [ "${!name:-yes}" = "yes" ]
 }
+if [ ! -f /run/.start_init_scripts.pid ]; then
+  __fail "init scripts"
+fi
+__pid_file_alive /run/.supervisor.pid || __fail "init supervisor"
 if __on POSTGRES; then
+  __engine_process_ready postgres
   pg_isready -q -h "$host" -p 5432 || __fail postgres
 fi
 if __on MARIADB; then
+  __engine_process_ready mariadb
   timeout 3 bash -c "</dev/tcp/$host/3306" 2>/dev/null || __fail mariadb
 fi
 if __on MONGODB; then
+  __engine_process_ready mongodb
   mongosh --quiet --host "$host" --eval 'db.adminCommand("ping")' >/dev/null 2>&1 || __fail mongodb
 fi
 if __on VALKEY; then
+  __engine_process_ready valkey
   valkey-cli -h "$host" ping 2>&1 | grep -qE -- 'PONG|NOAUTH' || __fail valkey
 fi
 if __on SQLD; then
+  __engine_process_ready sqld
   curl -q -sf --max-time 5 -o /dev/null "http://$host:8080/health" || __fail sqld
 fi
 if __on MSSQL && [ -x /opt/mssql/bin/sqlservr ]; then
+  __engine_process_ready mssql
   timeout 3 bash -c "</dev/tcp/$host/1433" 2>/dev/null || __fail mssql
 fi
+sqlite3 :memory: 'select 1;' | grep -qx '1' || __fail sqlite

@@ -51,6 +51,36 @@ esac
 export DEBIAN_FRONTEND=noninteractive
 CUSTOM_WORK="$(mktemp -d)"
 
+__download() {
+  local url="$1" destination="$2"
+  echo "Downloading $url"
+  curl -q --http1.1 -fSL --retry 8 --retry-all-errors --retry-delay 2 \
+    --retry-max-time 300 --connect-timeout 30 --max-time 300 \
+    "$url" -o "$destination"
+}
+
+__mariadb_restore_install_db() {
+  local install_db="/usr/bin/mariadb-install-db"
+  local original="$CUSTOM_WORK/mariadb-install-db.original"
+  if [ -f "$original" ]; then
+    rm -- "$install_db"
+    mv -- "$original" "$install_db"
+  fi
+}
+
+__mariadb_skip_build_init() {
+  local install_db="/usr/bin/mariadb-install-db"
+  local original="$CUSTOM_WORK/mariadb-install-db.original"
+  if [ ! -x "$install_db" ]; then
+    echo "database: $install_db is missing after installing mariadb-server-core" >&2
+    return 1
+  fi
+  mv -- "$install_db" "$original" || return
+  trap __mariadb_restore_install_db EXIT
+  printf '#!/bin/sh\nexit 0\n' >"$install_db"
+  chmod 755 "$install_db"
+}
+
 # Keep package scripts from starting daemons during the build
 printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d
 chmod 755 /usr/sbin/policy-rc.d
@@ -61,9 +91,9 @@ locale-gen en_US.UTF-8
 
 # Upstream package repositories
 mkdir -p /etc/apt/keyrings /etc/postgresql-common/createcluster.d
-curl -q -fsSL --retry 5 --retry-all-errors https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/keyrings/postgresql.asc
-curl -q -fsSL --retry 5 --retry-all-errors https://mariadb.org/mariadb_release_signing_key.pgp -o /etc/apt/keyrings/mariadb.pgp
-curl -q -fsSL --retry 5 --retry-all-errors "https://pgp.mongodb.com/server-${CUSTOM_MONGO_SERIES}.asc" -o /etc/apt/keyrings/mongodb.asc
+__download https://apt.postgresql.org/pub/repos/apt/ACCC4CF8.asc /etc/apt/keyrings/postgresql.asc
+__download https://mariadb.org/mariadb_release_signing_key.pgp /etc/apt/keyrings/mariadb.pgp
+__download "https://pgp.mongodb.com/server-${CUSTOM_MONGO_SERIES}.asc" /etc/apt/keyrings/mongodb.asc
 echo "deb [signed-by=/etc/apt/keyrings/postgresql.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" >/etc/apt/sources.list.d/pgdg.list
 echo "deb [signed-by=/etc/apt/keyrings/mariadb.pgp] https://dlm.mariadb.com/repo/mariadb-server/${CUSTOM_MARIADB_SERIES}/repo/ubuntu noble main" >/etc/apt/sources.list.d/mariadb.list
 echo "deb [signed-by=/etc/apt/keyrings/mongodb.asc] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/${CUSTOM_MONGO_SERIES} multiverse" >/etc/apt/sources.list.d/mongodb.list
@@ -71,18 +101,27 @@ echo "deb [signed-by=/etc/apt/keyrings/mongodb.asc] https://repo.mongodb.org/apt
 echo "create_main_cluster = false" >/etc/postgresql-common/createcluster.d/database.conf
 
 apt-get update
-apt-get install -yy --no-install-recommends "postgresql-${CUSTOM_PG_MAJOR}" mariadb-server mariadb-client mongodb-org-server mongodb-mongosh mongodb-database-tools
+apt-get install -yy --no-install-recommends "postgresql-${CUSTOM_PG_MAJOR}" mariadb-server-core mariadb-client mongodb-org-server mongodb-mongosh mongodb-database-tools
+if [ "$CUSTOM_ARCH" = "arm64" ]; then
+  # The official entrypoint initializes this disposable data directory at runtime.
+  # Skip the redundant package bootstrap, which is very slow under QEMU.
+  __mariadb_skip_build_init
+fi
+apt-get install -yy --no-install-recommends mariadb-server
+if [ "$CUSTOM_ARCH" = "arm64" ]; then
+  __mariadb_restore_install_db
+  trap - EXIT
+fi
 
 apt-get install -yy --no-install-recommends sqlite3
 mkdir -p /var/lib/sqlite
 
 if [ "$CUSTOM_ARCH" = "amd64" ]; then
   mkdir -p /usr/share/keyrings
-  curl -q -fsSL --retry 5 --retry-all-errors https://packages.microsoft.com/keys/microsoft.asc \
-    | gpg --batch --yes --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
-  curl -q -fsSL --retry 5 --retry-all-errors \
-    https://packages.microsoft.com/config/ubuntu/24.04/mssql-server-2025.list \
-    -o /etc/apt/sources.list.d/mssql-server-2025.list
+  __download https://packages.microsoft.com/keys/microsoft.asc "$CUSTOM_WORK/microsoft.asc"
+  gpg --batch --yes --dearmor -o /usr/share/keyrings/microsoft-prod.gpg "$CUSTOM_WORK/microsoft.asc"
+  __download https://packages.microsoft.com/config/ubuntu/24.04/mssql-server-2025.list \
+    /etc/apt/sources.list.d/mssql-server-2025.list
   apt-get update
   ACCEPT_EULA=Y MSSQL_PID=Developer apt-get install -yy --no-install-recommends mssql-server
 fi
@@ -91,8 +130,8 @@ fi
 CUSTOM_VALKEY="valkey-${CUSTOM_VALKEY_VERSION}-noble-${CUSTOM_VALKEY_ARCH}.tar.gz"
 (
   cd "$CUSTOM_WORK"
-  curl -q -fsSL --retry 5 --retry-all-errors -O "https://download.valkey.io/releases/${CUSTOM_VALKEY}"
-  curl -q -fsSL --retry 5 --retry-all-errors -O "https://download.valkey.io/releases/${CUSTOM_VALKEY}.sha256"
+  __download "https://download.valkey.io/releases/${CUSTOM_VALKEY}" "$CUSTOM_VALKEY"
+  __download "https://download.valkey.io/releases/${CUSTOM_VALKEY}.sha256" "${CUSTOM_VALKEY}.sha256"
   sha256sum -c "${CUSTOM_VALKEY}.sha256"
   tar -xzf "$CUSTOM_VALKEY"
   cp -a "${CUSTOM_VALKEY%.tar.gz}"/bin/. /usr/local/bin/
@@ -103,8 +142,8 @@ CUSTOM_SQLD="libsql-server-${CUSTOM_SQLD_ARCH}-unknown-linux-gnu.tar.xz"
 (
   cd "$CUSTOM_WORK"
   CUSTOM_URL="https://github.com/tursodatabase/libsql/releases/download/libsql-server-v${CUSTOM_SQLD_VERSION}"
-  curl -q -fsSL --retry 5 --retry-all-errors -O "${CUSTOM_URL}/${CUSTOM_SQLD}"
-  curl -q -fsSL --retry 5 --retry-all-errors -O "${CUSTOM_URL}/${CUSTOM_SQLD}.sha256"
+  __download "${CUSTOM_URL}/${CUSTOM_SQLD}" "$CUSTOM_SQLD"
+  __download "${CUSTOM_URL}/${CUSTOM_SQLD}.sha256" "${CUSTOM_SQLD}.sha256"
   sha256sum -c "${CUSTOM_SQLD}.sha256"
   tar -xJf "$CUSTOM_SQLD"
   install -m 755 "$(find . -type f -name sqld | head -n1)" /usr/local/bin/sqld

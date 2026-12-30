@@ -45,6 +45,81 @@ __cred_password() {
   return 0
 }
 
+__database_read_secret() {
+  local file="$1" password="" extra=""
+  if [ -L "$file" ] || [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    echo "database: $file must be a readable regular file" >&2
+    return 78
+  fi
+  {
+    IFS= read -r password || [ -n "$password" ] || {
+      echo "database: $file is empty" >&2
+      return 78
+    }
+    if IFS= read -r extra || [ -n "$extra" ]; then
+      echo "database: $file must contain one password on one line" >&2
+      return 78
+    fi
+  } <"$file"
+  [ -n "$password" ] || {
+    echo "database: $file is empty" >&2
+    return 78
+  }
+  printf '%s' "$password"
+}
+
+__database_write_secret() {
+  local file="/config/secrets" password="$1" temp=""
+  if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+    echo "database: $file must be a regular file" >&2
+    return 78
+  fi
+  mkdir -p /config || {
+    echo "database: could not create /config for the shared password file" >&2
+    return 1
+  }
+  temp="$(mktemp /config/.secrets.XXXXXX)" || {
+    echo "database: could not create a temporary shared password file in /config" >&2
+    return 1
+  }
+  if ! printf '%s\n' "$password" >"$temp" || ! chmod 644 "$temp"; then
+    rm -- "$temp" || true
+    echo "database: could not secure the shared password file in /config" >&2
+    return 1
+  fi
+  if ! mv -f -- "$temp" "$file"; then
+    rm -- "$temp" || true
+    echo "database: could not save the shared password to $file" >&2
+    return 1
+  fi
+}
+
+__database_ensure_shared_password() {
+  local password="" file="/config/secrets"
+  password="$(__cred_password)" || return
+  if [ -n "$password" ]; then
+    return 0
+  fi
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    password="$(__database_read_secret "$file")" || return
+    if [ "$(stat -c '%a' "$file" 2>/dev/null)" != 644 ]; then
+      chmod 644 "$file" || {
+        echo "database: could not set read permissions on $file" >&2
+        return 1
+      }
+    fi
+  else
+    password="$(od -An -N32 -tx1 /dev/urandom | tr -d '[:space:]')Aa1!" || {
+      echo "database: could not generate the shared password" >&2
+      return 1
+    }
+    __database_write_secret "$password" || return
+    echo "database: generated shared password in $file"
+  fi
+  ROOT_PASS_FILE="$file"
+  export ROOT_PASS_FILE
+}
+
 # the official MariaDB variables cannot create a second account with full rights
 __cred_mariadb_user() {
   local user="$1" password="$2" dir="/run/database/mariadb-init" sql=""
@@ -139,6 +214,7 @@ export ENTRYPOINT_EXIT_ON_SERVICE_EXIT="${ENTRYPOINT_EXIT_ON_SERVICE_EXIT:-yes}"
 __entrypoint_local() {
   local file=""
   rm -rf "/run/database"
+  __database_ensure_shared_password || return "$?"
   for file in /docker-entrypoint-initdb.d/*; do
     [ -f "$file" ] || continue
     echo "database: ignoring $file, move it into the postgres, mariadb or mongodb subdirectory" >&2
